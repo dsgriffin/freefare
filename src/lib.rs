@@ -562,8 +562,9 @@ impl Tag<'_> {
         )
     }
 
-    /// Sets the DESFire ATS bytes.
+    /// Sets the DESFire ATS bytes, including the leading total length byte.
     pub fn desfire_set_ats(&self, ats: &mut [u8]) -> Result<()> {
+        validate_ats(ats)?;
         check_status(
             self.raw.as_ptr(),
             unsafe { ffi::mifare_desfire_set_ats(self.raw.as_ptr(), ats.as_mut_ptr()) },
@@ -612,6 +613,7 @@ impl Tag<'_> {
 
     /// Returns DESFire file settings.
     pub fn desfire_file_settings(&self, file_no: u8) -> Result<ffi::MifareDESFireFileSettings> {
+        crate::validate_file_no(file_no)?;
         let mut settings = std::mem::MaybeUninit::uninit();
         check_status(
             self.raw.as_ptr(),
@@ -627,7 +629,8 @@ impl Tag<'_> {
         Ok(unsafe { settings.assume_init() })
     }
 
-    /// Reads data from a DESFire file.
+    /// Reads an explicit, nonzero byte count from a DESFire file.
+    /// A zero count means read-all to libfreefare and is rejected here.
     pub fn desfire_read_data(
         &self,
         file_no: u8,
@@ -635,19 +638,11 @@ impl Tag<'_> {
         length: usize,
         buffer: &mut [u8],
     ) -> Result<isize> {
-        if buffer.len() < length {
-            return Err(Error::new("Buffer is too small for the specified length."));
-        }
-
-        let result = unsafe {
-            ffi::mifare_desfire_read_data(
-                self.raw.as_ptr(),
-                file_no,
-                offset,
-                length,
-                buffer.as_mut_ptr().cast::<c_void>(),
-            )
-        };
+        crate::validate_file_no(file_no)?;
+        crate::validate_read(offset, length)?;
+        let result = crate::buffered_read(length, buffer, |dst| unsafe {
+            ffi::mifare_desfire_read_data(self.raw.as_ptr(), file_no, offset, length, dst)
+        })?;
 
         if result < 0 {
             Err(Error::from_tag(
@@ -668,6 +663,7 @@ impl Tag<'_> {
         length: usize,
         data: &[u8],
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if data.len() < length {
             return Err(Error::new(
                 "Provided data length is smaller than specified.",
@@ -697,6 +693,7 @@ impl Tag<'_> {
 
     /// Returns the current value stored in a DESFire value file.
     pub fn desfire_get_value(&self, file_no: u8) -> Result<i32> {
+        crate::validate_file_no(file_no)?;
         let mut value = 0;
         check_status(
             self.raw.as_ptr(),
@@ -708,6 +705,7 @@ impl Tag<'_> {
 
     /// Credits a DESFire value file.
     pub fn desfire_credit(&self, file_no: u8, amount: i32) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         check_status(
             self.raw.as_ptr(),
             unsafe { ffi::mifare_desfire_credit(self.raw.as_ptr(), file_no, amount) },
@@ -717,6 +715,7 @@ impl Tag<'_> {
 
     /// Debits a DESFire value file.
     pub fn desfire_debit(&self, file_no: u8, amount: i32) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         check_status(
             self.raw.as_ptr(),
             unsafe { ffi::mifare_desfire_debit(self.raw.as_ptr(), file_no, amount) },
@@ -880,6 +879,98 @@ fn copy_malloc_array<T: Copy>(ptr: *mut T, len: usize) -> Result<Vec<T>> {
     let result = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
     unsafe {
         free(ptr.cast::<c_void>());
+    }
+    Ok(result)
+}
+
+/// Transfers the entries of a native list without destroying them.
+///
+/// # Safety
+/// The list must be null or an exclusively owned, writable, null-terminated
+/// array. Its destructor must stop at the first null and free the array.
+unsafe fn take_handles<T>(
+    list: *mut *mut T,
+    destroy: unsafe extern "C" fn(*mut *mut T),
+) -> Vec<*mut T> {
+    let mut handles = Vec::new();
+    if !list.is_null() {
+        unsafe {
+            let mut entry = list;
+            while !(*entry).is_null() {
+                handles.push(*entry);
+                entry = entry.add(1);
+            }
+            // Both libfreefare destructors recursively free entries until null.
+            *list = ptr::null_mut();
+            destroy(list);
+        }
+    }
+    handles
+}
+
+// libfreefare copies ats[0] bytes into a fixed-size command buffer.
+fn validate_ats(ats: &[u8]) -> Result<()> {
+    if !(1..=20).contains(&ats.len()) || usize::from(ats[0]) != ats.len() {
+        return Err(Error::new(
+            "ATS must contain 1 to 20 bytes including its total length byte.",
+        ));
+    }
+    Ok(())
+}
+
+// libfreefare indexes a 32-entry file settings cache by file number.
+fn validate_file_no(file_no: u8) -> Result<()> {
+    if file_no >= 32 {
+        return Err(Error::new("DESFire file number must be in 0..=31."));
+    }
+    Ok(())
+}
+
+fn validate_read(offset: libc::off_t, count: usize) -> Result<()> {
+    // Both fields are encoded in three bytes. Zero requests all remaining data.
+    if !(0..=0xff_ffff).contains(&offset) || !(1..=0xff_ffff).contains(&count) {
+        return Err(Error::new(
+            "Expected a 24-bit offset and a nonzero 24-bit read count.",
+        ));
+    }
+    Ok(())
+}
+
+fn record_bytes(settings: &ffi::MifareDESFireFileSettings, count: usize) -> Result<usize> {
+    // Linear and cyclic files share the record layout in the C union.
+    if !matches!(settings.file_type, 0x03 | 0x04) {
+        return Err(Error::new("Expected a DESFire record file."));
+    }
+    let size = unsafe { settings.settings.linear_record_file.record_size } as usize;
+    count
+        .checked_mul(size)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| Error::new("Invalid DESFire record byte count."))
+}
+
+fn buffered_read(
+    bytes: usize,
+    buffer: &mut [u8],
+    read: impl FnOnce(*mut c_void) -> isize,
+) -> Result<isize> {
+    if bytes > buffer.len() {
+        return Err(Error::new("Buffer is too small for the requested data."));
+    }
+    // libfreefare stages the wire response before stripping authentication
+    // data. Reserve two AES blocks for CRC, padding or MAC, plus status.
+    let capacity = bytes + 2 * 16 + 1;
+    let mut scratch = Vec::<u8>::new();
+    scratch
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::new("Unable to allocate DESFire read buffer."))?;
+    scratch.resize(capacity, 0);
+    let result = read(scratch.as_mut_ptr().cast());
+    if result > 0 {
+        let n = result as usize;
+        if n > bytes {
+            return Err(Error::new("DESFire returned more data than requested."));
+        }
+        buffer[..n].copy_from_slice(&scratch[..n]);
     }
     Ok(result)
 }

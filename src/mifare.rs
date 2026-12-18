@@ -816,6 +816,12 @@ impl Mifare {
     }
 
     /// Retrieves the application IDs on a Mifare DESFire tag.
+    ///
+    /// The caller owns each returned ID. Release each once with
+    /// `libc::free(id.cast())` after use. The Vec owns only its storage.
+    ///
+    /// # Safety
+    /// The tag must be a live, connected DESFire tag.
     pub unsafe fn desfire_get_application_ids(
         tag: freefare_sys::FreefareTag,
     ) -> Result<Vec<freefare_sys::MifareDESFireAID>> {
@@ -838,9 +844,10 @@ impl Mifare {
             return Err(Error::new("Failed to retrieve application IDs."));
         }
 
-        let aid_vec = unsafe { std::slice::from_raw_parts(aids, count).to_vec() };
-        unsafe { freefare_sys::mifare_desfire_free_application_ids(aids) };
-        Ok(aid_vec)
+        if aids.is_null() && count != 0 {
+            return Err(Error::new("Missing DESFire application IDs."));
+        }
+        Ok(unsafe { crate::take_handles(aids, freefare_sys::mifare_desfire_free_application_ids) })
     }
 
     /// Creates a Mifare DESFire application with 3K3DES encryption.
@@ -1163,6 +1170,7 @@ impl Mifare {
         amount: i32,
         cs: ::std::os::raw::c_int,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot perform debit."));
         }
@@ -1182,6 +1190,7 @@ impl Mifare {
         file_no: u8,
         amount: i32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot perform limited credit."));
         }
@@ -1202,6 +1211,7 @@ impl Mifare {
         amount: i32,
         cs: ::std::os::raw::c_int,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot perform limited credit."));
         }
@@ -1226,6 +1236,7 @@ impl Mifare {
         length: usize,
         data: &[u8],
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot write record."));
         }
@@ -1262,6 +1273,7 @@ impl Mifare {
         data: &[u8],
         cs: ::std::os::raw::c_int,
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot write record."));
         }
@@ -1293,6 +1305,7 @@ impl Mifare {
     }
 
     /// Reads records from a file
+    /// Supply an explicit nonzero count. Native read-all requests are rejected.
     pub unsafe fn desfire_read_records(
         tag: freefare_sys::FreefareTag,
         file_no: u8,
@@ -1300,23 +1313,17 @@ impl Mifare {
         length: usize,
         buffer: &mut [u8],
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot read records."));
         }
 
-        if buffer.len() < length {
-            return Err(Error::new("Buffer is too small for the specified length."));
-        }
-
-        let result = unsafe {
-            freefare_sys::mifare_desfire_read_records(
-                tag,
-                file_no,
-                offset,
-                length,
-                buffer.as_mut_ptr() as *mut _,
-            )
-        };
+        crate::validate_read(offset, length)?;
+        let settings = unsafe { Self::desfire_get_file_settings(tag, file_no)? };
+        let bytes = crate::record_bytes(&settings, length)?;
+        let result = crate::buffered_read(bytes, buffer, |dst| unsafe {
+            freefare_sys::mifare_desfire_read_records(tag, file_no, offset, length, dst)
+        })?;
 
         if result < 0 {
             Err(Error::new("Failed to read records."))
@@ -1326,6 +1333,7 @@ impl Mifare {
     }
 
     /// Reads records from a file with communication settings
+    /// Supply an explicit nonzero count. Native read-all requests are rejected.
     pub unsafe fn desfire_read_records_ex(
         tag: freefare_sys::FreefareTag,
         file_no: u8,
@@ -1334,24 +1342,17 @@ impl Mifare {
         buffer: &mut [u8],
         cs: ::std::os::raw::c_int,
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot read records."));
         }
 
-        if buffer.len() < length {
-            return Err(Error::new("Buffer is too small for the specified length."));
-        }
-
-        let result = unsafe {
-            freefare_sys::mifare_desfire_read_records_ex(
-                tag,
-                file_no,
-                offset,
-                length,
-                buffer.as_mut_ptr() as *mut _,
-                cs,
-            )
-        };
+        crate::validate_read(offset, length)?;
+        let settings = unsafe { Self::desfire_get_file_settings(tag, file_no)? };
+        let bytes = crate::record_bytes(&settings, length)?;
+        let result = crate::buffered_read(bytes, buffer, |dst| unsafe {
+            freefare_sys::mifare_desfire_read_records_ex(tag, file_no, offset, length, dst, cs)
+        })?;
 
         if result < 0 {
             Err(Error::new(
@@ -1367,6 +1368,7 @@ impl Mifare {
         tag: freefare_sys::FreefareTag,
         file_no: u8,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot clear record file."));
         }
@@ -1435,6 +1437,7 @@ impl Mifare {
         max_number_of_records: u32,
         iso_file_id: u16,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot create linear record file."));
         }
@@ -1469,6 +1472,7 @@ impl Mifare {
         record_size: u32,
         max_number_of_records: u32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot create cyclic record file."));
         }
@@ -1493,6 +1497,7 @@ impl Mifare {
 
     /// Deletes a file on a Mifare DESFire tag
     pub unsafe fn desfire_delete_file(tag: freefare_sys::FreefareTag, file_no: u8) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot delete file."));
         }
@@ -1507,6 +1512,7 @@ impl Mifare {
     }
 
     /// Reads data from a file
+    /// Supply an explicit nonzero count. Native read-all requests are rejected.
     pub unsafe fn desfire_read_data(
         tag: freefare_sys::FreefareTag,
         file_no: u8,
@@ -1514,23 +1520,15 @@ impl Mifare {
         length: usize,
         buffer: &mut [u8],
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot read data."));
         }
 
-        if buffer.len() < length {
-            return Err(Error::new("Buffer is too small for the specified length."));
-        }
-
-        let result = unsafe {
-            freefare_sys::mifare_desfire_read_data(
-                tag,
-                file_no,
-                offset,
-                length,
-                buffer.as_mut_ptr() as *mut _,
-            )
-        };
+        crate::validate_read(offset, length)?;
+        let result = crate::buffered_read(length, buffer, |dst| unsafe {
+            freefare_sys::mifare_desfire_read_data(tag, file_no, offset, length, dst)
+        })?;
 
         if result < 0 {
             Err(Error::new("Failed to read data."))
@@ -1547,6 +1545,7 @@ impl Mifare {
         length: usize,
         data: &[u8],
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot write data."));
         }
@@ -1576,6 +1575,7 @@ impl Mifare {
 
     /// Gets a value from a file
     pub unsafe fn desfire_get_value(tag: freefare_sys::FreefareTag, file_no: u8) -> Result<i32> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot get value."));
         }
@@ -1598,6 +1598,7 @@ impl Mifare {
         file_no: u8,
         amount: i32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot credit amount."));
         }
@@ -1617,6 +1618,7 @@ impl Mifare {
         file_no: u8,
         amount: i32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot debit amount."));
         }
@@ -1706,7 +1708,11 @@ impl Mifare {
         }
     }
 
-    /// Frees a list of application IDs
+    /// Frees a native list of application IDs.
+    ///
+    /// # Safety
+    /// Pass only an intact null-terminated list from the native API.
+    /// Never pass the storage of a Rust Vec returned by desfire_get_application_ids.
     pub unsafe fn desfire_free_application_ids(
         aids: *mut freefare_sys::MifareDESFireAID,
     ) -> Result<()> {
@@ -1785,6 +1791,7 @@ impl Mifare {
             return Err(Error::new("Tag is null. Cannot set ATS."));
         }
 
+        crate::validate_ats(ats)?;
         let result = unsafe { freefare_sys::mifare_desfire_set_ats(tag, ats.as_mut_ptr()) };
 
         if result < 0 {
@@ -1862,6 +1869,7 @@ impl Mifare {
         tag: freefare_sys::FreefareTag,
         file_no: u8,
     ) -> Result<freefare_sys::MifareDESFireFileSettings> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot retrieve file settings."));
         }
@@ -1887,6 +1895,7 @@ impl Mifare {
         communication_settings: u8,
         access_rights: u16,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot change file settings."));
         }
@@ -1915,6 +1924,7 @@ impl Mifare {
         access_rights: u16,
         file_size: u32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot create standard data file."));
         }
@@ -1945,6 +1955,7 @@ impl Mifare {
         file_size: u32,
         iso_file_id: u16,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new(
                 "Tag is null. Cannot create standard data file with ISO parameters.",
@@ -1979,6 +1990,7 @@ impl Mifare {
         access_rights: u16,
         file_size: u32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot create backup data file."));
         }
@@ -2009,6 +2021,7 @@ impl Mifare {
         file_size: u32,
         iso_file_id: u16,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new(
                 "Tag is null. Cannot create backup data file with ISO parameters.",
@@ -2047,6 +2060,7 @@ impl Mifare {
         value: i32,
         limited_credit_enable: bool,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot create value file."));
         }
@@ -2080,6 +2094,7 @@ impl Mifare {
         record_size: u32,
         max_number_of_records: u32,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot create linear record file."));
         }
@@ -2112,6 +2127,7 @@ impl Mifare {
         max_number_of_records: u32,
         iso_file_id: u16,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new(
                 "Tag is null. Cannot create cyclic record file with ISO parameters.",
@@ -2140,6 +2156,7 @@ impl Mifare {
     }
 
     /// Reads data from a file with communication settings
+    /// Supply an explicit nonzero count. Native read-all requests are rejected.
     pub unsafe fn desfire_read_data_ex(
         tag: freefare_sys::FreefareTag,
         file_no: u8,
@@ -2148,24 +2165,22 @@ impl Mifare {
         buffer: &mut [u8],
         communication_settings: ::std::os::raw::c_int,
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot read data."));
         }
 
-        if buffer.len() < length {
-            return Err(Error::new("Buffer is too small for the specified length."));
-        }
-
-        let result = unsafe {
+        crate::validate_read(offset, length)?;
+        let result = crate::buffered_read(length, buffer, |dst| unsafe {
             freefare_sys::mifare_desfire_read_data_ex(
                 tag,
                 file_no,
                 offset,
                 length,
-                buffer.as_mut_ptr() as *mut _,
+                dst,
                 communication_settings,
             )
-        };
+        })?;
 
         if result < 0 {
             Err(Error::new(
@@ -2185,6 +2200,7 @@ impl Mifare {
         data: &[u8],
         communication_settings: ::std::os::raw::c_int,
     ) -> Result<isize> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot write data."));
         }
@@ -2221,6 +2237,7 @@ impl Mifare {
         file_no: u8,
         communication_settings: ::std::os::raw::c_int,
     ) -> Result<i32> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot get value."));
         }
@@ -2252,6 +2269,7 @@ impl Mifare {
         amount: i32,
         communication_settings: ::std::os::raw::c_int,
     ) -> Result<()> {
+        crate::validate_file_no(file_no)?;
         if tag.is_null() {
             return Err(Error::new("Tag is null. Cannot credit amount."));
         }

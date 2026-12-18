@@ -13,20 +13,13 @@ impl Freefare {
             return Err(Error::new("No tags found."));
         }
 
-        let mut tags = Vec::new();
-        let mut current = raw_tags;
-
-        while !unsafe { *current }.is_null() {
-            let tag = unsafe { *current };
-            let tag =
-                Tag::from_raw(tag).ok_or_else(|| Error::new("libfreefare returned a null tag"))?;
-            tags.push(tag);
-            current = unsafe { current.add(1) };
-        }
-
-        unsafe { freefare_sys::freefare_free_tags(raw_tags) };
-
-        Ok(tags)
+        // Each Tag now owns one handle and releases it in Drop.
+        Ok(
+            unsafe { crate::take_handles(raw_tags, freefare_sys::freefare_free_tags) }
+                .into_iter()
+                .map(|raw| Tag::from_raw(raw).expect("non-null tag before terminator"))
+                .collect(),
+        )
     }
 
     /// Creates a tag wrapper from a raw `nfc_iso14443a_info` target.
