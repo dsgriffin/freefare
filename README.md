@@ -17,8 +17,8 @@ Add these dependencies to `Cargo.toml`. The examples use `nfc` to open the reade
 
 ```toml
 [dependencies]
-freefare = "1.2.0"
-nfc = "1.0.0"
+freefare = "2.0.0"
+nfc = "2.0.0"
 ```
 
 If the linker cannot find the libraries, set `LIBFREEFARE_LIB_DIR` and
